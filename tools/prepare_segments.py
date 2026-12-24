@@ -1,45 +1,52 @@
 #!/usr/bin/env python3
-"""Cut your own copy of a source corpus to the segment boundaries of a published HuRo dataset.
+"""Cut your own copy of the Ego4D corpus to the segment boundaries of HuRo-Ego4D.
 
-The HuRo datasets ship annotations, and for some subsets the arm-removed video, but never the
-unmodified source frames. This rebuilds those frames from a corpus you downloaded yourself, in
-the layout the pipeline reads, so stages 7 to 10 run on the result:
+HuRo-Ego4D ships annotations only: no Ego4D pixel may be redistributed, so the segment video the
+other HuRo subsets carry is absent there and has to be rebuilt from a corpus you downloaded
+yourself. This writes it in the layout the pipeline reads, so stages 7 to 10 run on the result:
 
-    tools/prepare_segments.py --tables  <dataset>/clips_chunked \
-                              --source  <your copy of the corpus> \
-                              --out     clips
+    tools/prepare_segments.py --tables HuRo-Ego4D/clips_chunked \
+                              --source <your copy of the corpus>
 
-writes `clips_chunked/original/video/<clip_id>/<start>_<end>.mp4`, one file per segment of the
-dataset, each the frames its table describes.
+writes `HuRo-Ego4D/clips_chunked/original/video/<clip_id>/<start>_<end>.mp4`, one file per segment
+of the dataset, each the frames its table describes, and the
+`HuRo-Ego4D/clips_chunked/original/video/<clip_id>.done` marker stage 7 requires beside it. The
+output goes into the dataset's own tree because that is where the tables already are and stage 7
+takes the two together; `--out` exists only to name that tree explicitly.
+
+**Ego4D only.** EPIC-KITCHENS, Egocentric-10K and EgoVerse publish their `<start>_<end>.mp4`
+segments on the Hub already — use those, and do not run this tool on them. Egocentric-10K
+especially: its published frames were undistorted from the source's fisheye lens upstream of the
+tables, which is why they carry `xi = 0`, so cutting its raw 1080p fisheye to the tables' size
+would hand the pipeline frames whose geometry does not match its own annotations.
 
 Two things make this more than `ffmpeg -ss`:
 
   * `start` and `end` index the clip **at the frame size and rate the tables record**, not the
-    original file. That is the README's 256-pixel-shorter-side, 30 fps encode for EPIC-KITCHENS
-    and Ego4D, and the subset's own size for Egocentric-10K and EgoVerse — so the target is read
+    original file — the README's 256-pixel-shorter-side, 30 fps encode — so the target is read
     from the table rather than assumed. A clip that already matches is used as it is; anything
     else is re-encoded once and cached beside the output.
   * Stage 6 **rectifies** every frame before writing a segment, so the geometry columns in the
     dataset describe the rectified frame. Where `xi` is non-zero the same maps are rebuilt here
     from the table's own `fx, fy, cx, cy, xi` and applied. Rectification preserves the frame
     size, so a cut made without it is wrong in a way nothing downstream notices: the hand
-    keypoints and camera poses simply do not line up with the pixels. Most EPIC-KITCHENS and Ego4D
-    segments are affected; Egocentric-10K and EgoVerse carry `xi = 0` throughout.
+    keypoints and camera poses simply do not line up with the pixels. Most Ego4D segments are
+    affected.
 
 Every segment written is checked against its table: frame count, frame size, and the pinhole the
 rebuilt maps produce against the `pinhole_*` columns the dataset publishes. A segment that fails
-is not written, and the exit status is non-zero if any did.
+is not written, the clip's marker is withheld, and the exit status is non-zero if any did.
 
-    --check-only   run every check, write nothing
+    --check-only   run every table check, write nothing; needs neither the corpus nor ffmpeg
     --clips        comma list, or @file with one clip id per line (default: all in --tables)
     --jobs         clips in parallel (default 4; each uses one ffmpeg and one decoder)
 
-ffmpeg is needed only to re-encode a clip that is not already at the tables' geometry. A corpus
-that already is, and `--check-only`, run without it.
+ffmpeg is needed only to re-encode a clip that is not already at the tables' geometry.
 """
 import argparse
 import os
 import os.path as osp
+import re
 import shutil
 import subprocess
 import sys
@@ -56,21 +63,59 @@ from common.video import save_video_task
 
 VIDEO_SUFFIXES = (".mp4", ".MP4", ".mov", ".MOV", ".mkv", ".MKV", ".avi", ".AVI", ".webm")
 FPS = 30
+# The subsets that publish their segment video; this tool is for the one that cannot.
+SHIPS_VIDEO = {
+    "HuRo-EPIC-KITCHENS": "EPIC-KITCHENS",
+    "HuRo-Egocentric10K": "Egocentric-10K",
+    "HuRo-EgoVerse": "EgoVerse",
+}
+WANTED = "HuRo-Ego4D"
 
 
-def find_source(source_root: Path, clip_id: str):
-    """The source file for `clip_id`, searched recursively. A clip id is the source file's name
-    without its suffix (`common/paths.py:mp4_clip_id`), which holds for every HuRo corpus."""
-    for suffix in VIDEO_SUFFIXES:
-        direct = source_root / (clip_id + suffix)
-        if direct.is_file():
-            return direct
-    hits = sorted(p for p in source_root.rglob("*") if p.is_file() and p.suffix in VIDEO_SUFFIXES
-                  and p.stem == clip_id)
-    if len(hits) > 1:
-        raise FileNotFoundError(f"{clip_id}: {len(hits)} source files match, cannot choose: "
-                                + ", ".join(str(h) for h in hits[:4]))
-    return hits[0] if hits else None
+def dataset_name(tables_root: Path):
+    """The dataset's name from its card's title, or None when there is no card to read."""
+    card = tables_root.parent / "README.md"
+    if not card.is_file():
+        return None
+    for line in card.read_text(errors="replace").splitlines():
+        m = re.match(r"#\s+(HuRo-\S+)\s*$", line)
+        if m:
+            return m.group(1)
+    return None
+
+
+def build_source_index(source_root: Path, clip_ids):
+    """{clip_id: path} for the clips that have a source file.
+
+    A clip id is the source file's name without its suffix (`common/paths.py:mp4_clip_id`), which
+    holds for every HuRo corpus. The Ego4D CLI lays its downloads out as `<dir>/v2/clips/<uid>.mp4`,
+    so pointing `--source` at that directory resolves every clip without a walk; a nested corpus is
+    walked once, not once per clip."""
+    index, missing = {}, []
+    for clip_id in clip_ids:
+        for suffix in VIDEO_SUFFIXES:
+            direct = source_root / (clip_id + suffix)
+            if direct.is_file():
+                index[clip_id] = direct
+                break
+        else:
+            missing.append(clip_id)
+    if not missing:
+        return index, []
+    wanted, seen = set(missing), {}
+    for dirpath, _, filenames in os.walk(source_root):
+        for fn in filenames:
+            stem, suffix = osp.splitext(fn)
+            if suffix in VIDEO_SUFFIXES and stem in wanted:
+                seen.setdefault(stem, []).append(Path(dirpath) / fn)
+    duplicates = []
+    for clip_id, hits in seen.items():
+        if len(hits) > 1:
+            shown = ", ".join(osp.relpath(h, source_root) for h in sorted(hits)[:4])
+            duplicates.append(f"{clip_id}: {len(hits)} source files match, cannot choose: {shown}")
+        else:
+            index[clip_id] = hits[0]
+    return index, duplicates
 
 
 def probe(path: Path):
@@ -83,11 +128,13 @@ def probe(path: Path):
 def source_at_table_geometry(src: Path, cache: Path, W: int, H: int, clip_id: str):
     """The clip at the frame size and rate the dataset's indices refer to.
 
-    The target comes from the table, not from a fixed recipe: the published subsets were not all
-    encoded the same way. EPIC-KITCHENS and Ego4D carry the README's 256-pixel-shorter-side
-    re-encode, while Egocentric-10K and EgoVerse were prepared at their own size upstream. A clip
-    that already matches is used as it is; anything else is re-encoded to exactly W x H at 30 fps
-    and cached, so re-running costs nothing."""
+    The target comes from the table, not from a fixed recipe. A clip that already matches is used
+    as it is; anything else is re-encoded to exactly W x H and cached, so re-running costs nothing.
+    The command below is the one the published segments were made with. The shorter side is set by
+    expression and the longer one follows the source's aspect ratio, so the scaler sees the same
+    geometry it saw then; the result is checked against the table's W x H either way. An `fps`
+    filter is added only for a source that is not already at 30 fps, because inserting one changes
+    the pixels of a source that is."""
     sw, sh, sfps = probe(src)
     if (sw, sh) == (W, H) and abs(sfps - FPS) < 0.01:
         return src
@@ -105,12 +152,23 @@ def source_at_table_geometry(src: Path, cache: Path, W: int, H: int, clip_id: st
             "no ffmpeg at all.")
     cache.parent.mkdir(parents=True, exist_ok=True)
     tmp = cache.with_suffix(".tmp.mp4")
-    cmd = ["ffmpeg", "-nostdin", "-y", "-i", str(src),
-           "-vf", f"fps={FPS},scale={W}:{H}", "-c:v", "libx264", "-crf", "18", "-an", str(tmp)]
+    short = min(W, H)
+    scale = (f"scale=w=if(gte(iw\\,ih)\\,-2\\,trunc(({short})/2)*2)"
+             f":h=if(gte(iw\\,ih)\\,trunc(({short})/2)*2\\,-2)")
+    vf = scale if abs(sfps - FPS) < 0.01 else f"fps={FPS},{scale}"
+    cmd = ["ffmpeg", "-nostdin", "-y", "-i", str(src), "-map", "0:v:0",
+           "-vf", f"{vf},setsar=1", "-c:v", "libx264", "-crf", "16", "-preset", "medium",
+           "-pix_fmt", "yuv420p", "-threads", "1", "-an", str(tmp)]
     r = subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
     if r.returncode != 0:
         tmp.unlink(missing_ok=True)
-        raise RuntimeError(f"ffmpeg failed on {src}:\n{r.stderr.decode()[-2000:]}")
+        raise RuntimeError(f"ffmpeg failed on {src.name}:\n{r.stderr.decode()[-2000:]}")
+    got = probe(tmp)[:2]
+    if got != (W, H):
+        tmp.unlink(missing_ok=True)
+        raise RuntimeError(f"{clip_id}: the re-encode came out {got[0]}x{got[1]} and the tables "
+                           f"describe {W}x{H}. The source's aspect ratio does not reduce to the "
+                           "published one, so this is not the clip these tables index.")
     os.replace(tmp, cache)
     return cache
 
@@ -147,18 +205,26 @@ def clip_maps(head, clip_id):
     return True, map1, map2
 
 
-def do_clip(tables_root, source_root, out_root, clip_id, check_only):
+def mark_done(path: Path):
+    """Stage 6's marker, written the way stage 6 writes it."""
+    tmp = path.with_suffix(path.suffix + ".tmp")
+    with open(tmp, "wb"):
+        pass
+    os.replace(tmp, path)
+
+
+def do_clip(tables_root, src_path, out_root, clip_id, check_only):
     """Re-encode one clip and cut every segment the dataset lists for it. Returns a report."""
     annot_dir = Path(tables_root) / "original" / "annot" / clip_id
     stems = sorted(p.stem for p in annot_dir.glob("*.parquet"))
     rep = {"clip": clip_id, "segments": len(stems), "written": 0, "skipped": 0,
-           "missing_source": 0, "rectified": False, "reencoded": 0, "errors": []}
+           "missing_source": 0, "rectified": False, "reencoded": 0, "marked": False, "errors": []}
     if not stems:
         rep["errors"].append(f"{clip_id}: no segment tables under {annot_dir}")
         return rep
 
     out_video = Path(out_root + "_chunked") / "original" / "video" / clip_id
-    want = {}                                   # stem -> (start, end, rows, head)
+    want, on_disk = {}, []                      # stem -> (start, end, rows, head)
     for stem in stems:
         start, end = (int(x) for x in stem.split("_"))
         rows, head = segment_table(annot_dir, stem)
@@ -168,27 +234,32 @@ def do_clip(tables_root, source_root, out_root, clip_id, check_only):
             continue
         if not check_only and (out_video / f"{stem}.mp4").is_file():
             rep["skipped"] += 1
+            on_disk.append(stem)
             continue
         want[stem] = (start, end, rows, head)
-    if not want:
-        return rep
 
     # The table checks and the rectification cross-check come first: they need no source video,
     # and they are what --check-only exists for.
-    head0 = next(iter(want.values()))[3]
-    try:
-        undist, map1, map2 = clip_maps(head0, clip_id)
-    except Exception as e:
-        rep["errors"].append(str(e))
+    head0 = (next(iter(want.values()))[3] if want
+             else segment_table(annot_dir, on_disk[0])[1] if on_disk else None)
+    if head0 is not None:
+        try:
+            undist, map1, map2 = clip_maps(head0, clip_id)
+        except Exception as e:
+            rep["errors"].append(str(e))
+            return rep
+        rep["rectified"] = bool(undist)
+    if not want:
+        _mark_if_complete(out_video, clip_id, stems, rep, check_only)
         return rep
-    rep["rectified"] = bool(undist)
 
-    src = find_source(Path(source_root), clip_id)
-    if src is None:
+    if src_path is None:
         rep["missing_source"] = 1
-        rep["errors"].append(f"{clip_id}: no source video found under {source_root}")
+        # In --check-only the corpus is not the subject: every table check above has run, and a
+        # clip you have not downloaded yet is not a failure of this dataset.
+        if not check_only:
+            rep["errors"].append(f"{clip_id}: no source video found")
         return rep
-
     if check_only:
         rep["written"] = len(want)
         return rep
@@ -196,16 +267,17 @@ def do_clip(tables_root, source_root, out_root, clip_id, check_only):
     H, W = int(head0["height"]), int(head0["width"])
     cache = Path(out_root + "_source30") / f"{clip_id}.mp4"
     try:
-        enc = source_at_table_geometry(src, cache, W, H, clip_id)
+        enc = source_at_table_geometry(Path(src_path), cache, W, H, clip_id)
     except Exception as e:
         rep["errors"].append(str(e))
         return rep
-    rep["reencoded"] = int(enc != src)
+    rep["reencoded"] = int(enc != Path(src_path))
     out_video.mkdir(parents=True, exist_ok=True)
     # One decode pass. Segments may overlap, so every segment covering the current frame keeps a
     # copy; a segment is encoded and dropped as soon as its last frame goes by, which bounds
     # memory by the longest overlap rather than by the clip.
     active, pending = [], sorted(want.items(), key=lambda kv: kv[1][0])
+    idx = -1
     try:
         with av.open(str(enc)) as container:
             for idx, frame in enumerate(container.decode(video=0)):
@@ -231,10 +303,31 @@ def do_clip(tables_root, source_root, out_root, clip_id, check_only):
     except Exception as e:
         rep["errors"].append(f"{clip_id}: {e}")
         return rep
+    # A source shorter than the dataset's own copy leaves segments behind: those that were opened
+    # and never closed, and those whose first frame the decode never reached. Both are failures —
+    # without this the tool reported a short clip as a clean run.
+    last = f"the re-encode ends at frame {idx}" if idx >= 0 else "the re-encode decoded no frames"
     for buf in active:
-        rep["errors"].append(f"{clip_id}/{buf['stem']}: the re-encode ends at frame {idx}, before "
-                             f"the segment's last frame {buf['end']}")
+        rep["errors"].append(f"{clip_id}/{buf['stem']}: {last}, before the segment's last frame "
+                             f"{buf['end']}")
+    for stem, (s, e, _rows, _head) in pending:
+        rep["errors"].append(f"{clip_id}/{stem}: {last}, before the segment's first frame {s}")
+    _mark_if_complete(out_video, clip_id, stems, rep, check_only)
     return rep
+
+
+def _mark_if_complete(out_video: Path, clip_id, stems, rep, check_only):
+    """Stage 7 refuses a clip whose annotations are there without this marker beside its video, so
+    it is written once every segment of the clip is on disk — newly cut or already there — and
+    withheld the moment one is missing."""
+    if check_only or rep["errors"]:
+        return
+    if not all((out_video / f"{stem}.mp4").is_file() for stem in stems):
+        return
+    marker = out_video.parent / f"{clip_id}.done"
+    if not marker.exists():
+        mark_done(marker)
+    rep["marked"] = True
 
 
 def _write(out_video, buf, W, H, clip_id, rep):
@@ -251,19 +344,57 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__,
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--tables", required=True,
-                    help="the dataset's clips_chunked directory, as downloaded")
+                    help="HuRo-Ego4D's clips_chunked directory, as downloaded")
     ap.add_argument("--source", required=True,
-                    help="your own copy of the source corpus, searched recursively")
-    ap.add_argument("--out", required=True,
-                    help="output path WITHOUT the _chunked suffix, as the stages take it")
+                    help="your own copy of the Ego4D corpus (the Ego4D CLI's <dir>/v2/clips)")
+    ap.add_argument("--out", default=None,
+                    help="the tree to write into, without the _chunked suffix, as the stages take "
+                         "it. Defaults to --tables with that suffix removed, which is the only "
+                         "value stage 7 can use: it lists clips from <out>_chunked/original/annot")
     ap.add_argument("--clips", default=None, help="comma list, or @file with one clip id per line")
     ap.add_argument("--jobs", type=int, default=4)
-    ap.add_argument("--check-only", action="store_true", help="run every check, write nothing")
+    ap.add_argument("--check-only", action="store_true",
+                    help="run every table check, write nothing; needs neither the corpus nor "
+                         "ffmpeg, and clips you have not downloaded are reported, not failed")
     args = ap.parse_args()
 
-    annot_root = Path(args.tables) / "original" / "annot"
+    tables_root = Path(osp.normpath(args.tables))
+    annot_root = tables_root / "original" / "annot"
     if not annot_root.is_dir():
         sys.exit(f"{annot_root} does not exist — is --tables the dataset's clips_chunked?")
+    if not tables_root.name.endswith("_chunked"):
+        sys.exit(f"--tables {tables_root} does not end in _chunked, so the tree to write into "
+                 "cannot be derived from it. Point it at the dataset's clips_chunked directory.")
+
+    # The three subsets that publish their segment video must not be re-cut: for Egocentric-10K
+    # the result would be geometrically wrong, and for the other two it would merely replace
+    # files the Hub already carries.
+    name = dataset_name(tables_root)
+    if name in SHIPS_VIDEO:
+        sys.exit(f"{tables_root.parent.name} is the {SHIPS_VIDEO[name]} subset, which publishes "
+                 "its <start>_<end>.mp4 segments on the Hub — use those. This tool is for "
+                 "HuRo-Ego4D, the one subset whose source pixels cannot be redistributed."
+                 + ("\nEgocentric-10K's published frames were undistorted from the source's "
+                    "fisheye lens before the tables were made, which is why they carry xi = 0, so "
+                    "a cut from the raw source would not match its own annotations."
+                    if name == "HuRo-Egocentric10K" else ""))
+    if name is None:
+        print(f"note: no dataset card beside {tables_root.name}, so the subset could not be "
+              f"confirmed. This tool is for {WANTED} only.")
+    elif name != WANTED:
+        print(f"note: the card beside {tables_root.name} reads {name}, not {WANTED}. This tool is "
+              f"for {WANTED} only.")
+
+    # The output has to land in the tables' own tree: stage 7 lists clips from
+    # <input_dir>_chunked/original/annot, so video written anywhere else leaves it with nothing to
+    # do and it exits cleanly having done nothing.
+    out_root = str(tables_root)[: -len("_chunked")]
+    if args.out is not None and osp.normpath(args.out) != out_root:
+        sys.exit(f"--out {args.out} would put the video beside the tables instead of in with "
+                 f"them, and stage 7 reads the two together: it lists clips from "
+                 f"{osp.normpath(args.out)}_chunked/original/annot, which your tables are not in, "
+                 f"and would exit having written nothing. Drop --out, or pass --out {out_root}.")
+
     if args.clips is None:
         clips = sorted(p.name for p in annot_root.iterdir() if p.is_dir())
     elif args.clips.startswith("@"):
@@ -272,18 +403,28 @@ def main():
         clips = [c.strip() for c in args.clips.split(",") if c.strip()]
     if not clips:
         sys.exit("no clips selected")
+
+    index, duplicates = build_source_index(Path(args.source), clips)
+    for d in duplicates:
+        print("  !", d)
+    ambiguous = {d.split(":", 1)[0] for d in duplicates}
+    clips = [c for c in clips if c not in ambiguous]
+    if not clips:
+        sys.exit(f"every selected clip has more than one matching source file under {args.source}")
     print(f"{len(clips)} clips, {args.jobs} at a time"
-          + (" — checking only, nothing is written" if args.check_only else ""))
+          + (" — checking only, nothing is written" if args.check_only else "")
+          + f"; {len(index)} of them found under {args.source}")
     totals = {"segments": 0, "written": 0, "skipped": 0, "missing_source": 0, "reencoded": 0}
-    errors, rectified = [], 0
+    errors, rectified, marked = list(duplicates), 0, 0
     with ProcessPoolExecutor(max_workers=args.jobs) as ex:
-        futs = {ex.submit(do_clip, args.tables, args.source, args.out, c, args.check_only): c
-                for c in clips}
+        futs = {ex.submit(do_clip, str(tables_root), str(index[c]) if c in index else None,
+                          out_root, c, args.check_only): c for c in clips}
         for n, fut in enumerate(as_completed(futs), 1):
             rep = fut.result()
             for k in totals:
                 totals[k] += rep[k]
             rectified += int(rep["rectified"])
+            marked += int(rep["marked"])
             errors += rep["errors"]
             for e in rep["errors"]:
                 print("  !", e)
@@ -296,11 +437,15 @@ def main():
     print(f"{rectified} of {len(clips)} clips need rectification; their geometry columns "
           "describe the rectified frame")
     if totals["missing_source"]:
-        print(f"{totals['missing_source']} clips have no source video under {args.source} — "
-              "every other check above still ran on their tables")
-    if not args.check_only and totals["written"]:
-        print(f"segments are under {args.out}_chunked/original/video/ — point the stages at "
-              f"--input_dir {args.out}")
+        print(f"{totals['missing_source']} clips have no source video under {args.source}"
+              + (" — every table check above still ran on them" if args.check_only
+                 else "; download them and run this again"))
+    if not args.check_only:
+        print(f"{marked} of {len(clips)} clips are complete and carry their "
+              "original/video/<clip_id>.done marker")
+        if totals["written"]:
+            print(f"segments are under {out_root}_chunked/original/video/ — point the stages at "
+                  f"--input_dir {out_root}")
     sys.exit(1 if errors else 0)
 
 
