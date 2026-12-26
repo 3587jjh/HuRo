@@ -25,7 +25,8 @@ Two things make this more than `ffmpeg -ss`:
   * `start` and `end` index the clip **at the frame size and rate the tables record**, not the
     original file — the README's 256-pixel-shorter-side, 30 fps encode — so the target is read
     from the table rather than assumed. A clip that already matches is used as it is; anything
-    else is re-encoded once and cached beside the output.
+    else is re-encoded to that geometry for the run, and the re-encode is deleted as soon as the
+    clip is done, so the corpus is never doubled on disk.
   * Stage 6 **rectifies** every frame before writing a segment, so the geometry columns in the
     dataset describe the rectified frame. Where `xi` is non-zero the same maps are rebuilt here
     from the table's own `fx, fy, cx, cy, xi` and applied. Rectification preserves the frame
@@ -118,40 +119,54 @@ def build_source_index(source_root: Path, clip_ids):
     return index, duplicates
 
 
-def probe(path: Path):
-    """(width, height, fps) of a video's first stream."""
-    with av.open(str(path)) as c:
-        st = c.streams.video[0]
-        return st.codec_context.width, st.codec_context.height, float(st.average_rate or 0)
+def probe(path: Path, clip_id: str = None):
+    """(width, height, fps) of a video's first stream.
+
+    Anything that is not a readable video is reported as that, named by its clip: the bare
+    `tuple index out of range` a stream-less file used to raise said nothing about which file."""
+    who = clip_id or Path(path).name
+    try:
+        with av.open(str(path)) as c:
+            if not c.streams.video:
+                raise RuntimeError(f"{who}: {path} carries no video stream, so it cannot be the "
+                                   "clip these tables index")
+            st = c.streams.video[0]
+            return st.codec_context.width, st.codec_context.height, float(st.average_rate or 0)
+    except RuntimeError:
+        raise
+    except Exception as e:
+        raise RuntimeError(f"{who}: {path} could not be read as video "
+                           f"({e.__class__.__name__}: {e})")
 
 
-def source_at_table_geometry(src: Path, cache: Path, W: int, H: int, clip_id: str):
+def source_at_table_geometry(src: Path, work: Path, W: int, H: int, clip_id: str):
     """The clip at the frame size and rate the dataset's indices refer to.
 
     The target comes from the table, not from a fixed recipe. A clip that already matches is used
-    as it is; anything else is re-encoded to exactly W x H and cached, so re-running costs nothing.
-    The command below is the one the published segments were made with. The shorter side is set by
-    expression and the longer one follows the source's aspect ratio, so the scaler sees the same
-    geometry it saw then; the result is checked against the table's W x H either way. An `fps`
-    filter is added only for a source that is not already at 30 fps, because inserting one changes
-    the pixels of a source that is."""
-    sw, sh, sfps = probe(src)
+    as it is; anything else is re-encoded to exactly W x H into `work`, which the caller removes
+    when the clip is done. Nothing re-encoded is kept between runs: a kept file was read again
+    whatever had happened to the source beside it, so a clip re-downloaded after arriving
+    truncated was cut from the truncated copy. The command below is the one the published
+    segments were made
+    with. The shorter side is set by expression and the longer one follows the source's aspect
+    ratio, so the scaler sees the same geometry it saw then; the result is checked against the
+    table's W x H either way. An `fps` filter is added only for a source that is not already at
+    30 fps, because inserting one changes the pixels of a source that is."""
+    sw, sh, sfps = probe(src, clip_id)
     if (sw, sh) == (W, H) and abs(sfps - FPS) < 0.01:
         return src
     if abs((sw / sh) - (W / H)) > 0.02:
         raise RuntimeError(f"{clip_id}: the source is {sw}x{sh} and the tables describe {W}x{H}, "
                            "a different aspect ratio. Re-encoding would distort the frame, so "
                            "this is almost certainly the wrong source file.")
-    if cache.is_file() and cache.stat().st_size > 0 and probe(cache)[:2] == (W, H):
-        return cache
     if shutil.which("ffmpeg") is None:
         raise RuntimeError(
             f"{clip_id}: the source is {sw}x{sh} at {sfps:.3f} fps and the tables describe "
             f"{W}x{H} at {FPS} fps, so it has to be re-encoded first, and ffmpeg is not on "
             "PATH. setup/setup.sh installs it. A corpus already at the tables' geometry needs "
             "no ffmpeg at all.")
-    cache.parent.mkdir(parents=True, exist_ok=True)
-    tmp = cache.with_suffix(".tmp.mp4")
+    work.parent.mkdir(parents=True, exist_ok=True)
+    tmp = work.with_suffix(".tmp.mp4")
     short = min(W, H)
     scale = (f"scale=w=if(gte(iw\\,ih)\\,-2\\,trunc(({short})/2)*2)"
              f":h=if(gte(iw\\,ih)\\,trunc(({short})/2)*2\\,-2)")
@@ -163,14 +178,14 @@ def source_at_table_geometry(src: Path, cache: Path, W: int, H: int, clip_id: st
     if r.returncode != 0:
         tmp.unlink(missing_ok=True)
         raise RuntimeError(f"ffmpeg failed on {src.name}:\n{r.stderr.decode()[-2000:]}")
-    got = probe(tmp)[:2]
+    got = probe(tmp, clip_id)[:2]
     if got != (W, H):
         tmp.unlink(missing_ok=True)
         raise RuntimeError(f"{clip_id}: the re-encode came out {got[0]}x{got[1]} and the tables "
                            f"describe {W}x{H}. The source's aspect ratio does not reduce to the "
                            "published one, so this is not the clip these tables index.")
-    os.replace(tmp, cache)
-    return cache
+    os.replace(tmp, work)
+    return work
 
 
 def segment_table(annot_dir: Path, stem: str):
@@ -265,55 +280,68 @@ def do_clip(tables_root, src_path, out_root, clip_id, check_only):
         return rep
 
     H, W = int(head0["height"]), int(head0["width"])
-    cache = Path(out_root + "_source30") / f"{clip_id}.mp4"
+    # The re-encode is this run's own working file, not a cache. A cached one was reused whatever
+    # had happened to the source beside it, so a reader who re-downloaded a clip that had arrived
+    # truncated got the truncated re-encode again, and an error naming a frame count that no
+    # longer matched anything on disk. It is removed as soon as the clip is done, which also keeps
+    # the corpus from being doubled on disk. Nothing is lost by that: a finished clip returns above
+    # without reaching here, so a kept file could only ever have been read on a retry of a clip
+    # that failed — exactly the case where it was wrong.
+    work = Path(out_root + "_source30") / f"{clip_id}.{os.getpid()}.mp4"
     try:
-        enc = source_at_table_geometry(Path(src_path), cache, W, H, clip_id)
+        enc = source_at_table_geometry(Path(src_path), work, W, H, clip_id)
     except Exception as e:
         rep["errors"].append(str(e))
+        work.unlink(missing_ok=True)
         return rep
-    rep["reencoded"] = int(enc != Path(src_path))
-    out_video.mkdir(parents=True, exist_ok=True)
-    # One decode pass. Segments may overlap, so every segment covering the current frame keeps a
-    # copy; a segment is encoded and dropped as soon as its last frame goes by, which bounds
-    # memory by the longest overlap rather than by the clip.
-    active, pending = [], sorted(want.items(), key=lambda kv: kv[1][0])
-    idx = -1
     try:
-        with av.open(str(enc)) as container:
-            for idx, frame in enumerate(container.decode(video=0)):
-                while pending and pending[0][1][0] == idx:
-                    stem, (s, e, rows, _) = pending.pop(0)
-                    active.append({"stem": stem, "end": e, "rows": rows, "frames": []})
-                if not active and not pending:
-                    break
-                if not active:
-                    continue
-                im = frame.to_ndarray(format="bgr24")
-                if (im.shape[0], im.shape[1]) != (H, W):
-                    raise RuntimeError(
-                        f"{clip_id}: decoded {im.shape[1]}x{im.shape[0]} but the tables describe "
-                        f"{W}x{H}. The source file is not the one these tables index.")
-                if undist:
-                    im = undistort_apply(im, map1, map2)
-                for buf in active:
-                    buf["frames"].append(im)
-                for buf in [b for b in active if b["end"] == idx]:
-                    active.remove(buf)
-                    _write(out_video, buf, W, H, clip_id, rep)
-    except Exception as e:
-        rep["errors"].append(f"{clip_id}: {e}")
+        rep["reencoded"] = int(enc != Path(src_path))
+        out_video.mkdir(parents=True, exist_ok=True)
+        # One decode pass. Segments may overlap, so every segment covering the current frame keeps a
+        # copy; a segment is encoded and dropped as soon as its last frame goes by, which bounds
+        # memory by the longest overlap rather than by the clip.
+        active, pending = [], sorted(want.items(), key=lambda kv: kv[1][0])
+        idx = -1
+        try:
+            with av.open(str(enc)) as container:
+                for idx, frame in enumerate(container.decode(video=0)):
+                    while pending and pending[0][1][0] == idx:
+                        stem, (s, e, rows, _) = pending.pop(0)
+                        active.append({"stem": stem, "end": e, "rows": rows, "frames": []})
+                    if not active and not pending:
+                        break
+                    if not active:
+                        continue
+                    im = frame.to_ndarray(format="bgr24")
+                    if (im.shape[0], im.shape[1]) != (H, W):
+                        raise RuntimeError(
+                            f"{clip_id}: decoded {im.shape[1]}x{im.shape[0]} but the tables "
+                            f"describe {W}x{H}. This is not the file these tables index.")
+                    if undist:
+                        im = undistort_apply(im, map1, map2)
+                    for buf in active:
+                        buf["frames"].append(im)
+                    for buf in [b for b in active if b["end"] == idx]:
+                        active.remove(buf)
+                        _write(out_video, buf, W, H, clip_id, rep)
+        except Exception as e:
+            rep["errors"].append(f"{clip_id}: {e}")
+            return rep
+        # A source shorter than the dataset's own copy leaves segments behind: those that were
+        # opened and never closed, and those whose first frame the decode never reached. Both are
+        # failures — without this the tool reported a short clip as a clean run.
+        last = (f"the re-encode ends at frame {idx}" if idx >= 0
+                else "the re-encode decoded no frames")
+        for buf in active:
+            rep["errors"].append(f"{clip_id}/{buf['stem']}: {last}, before the segment's last "
+                                 f"frame {buf['end']}")
+        for stem, (s, e, _rows, _head) in pending:
+            rep["errors"].append(f"{clip_id}/{stem}: {last}, before the segment's first frame {s}")
+        _mark_if_complete(out_video, clip_id, stems, rep, check_only)
         return rep
-    # A source shorter than the dataset's own copy leaves segments behind: those that were opened
-    # and never closed, and those whose first frame the decode never reached. Both are failures —
-    # without this the tool reported a short clip as a clean run.
-    last = f"the re-encode ends at frame {idx}" if idx >= 0 else "the re-encode decoded no frames"
-    for buf in active:
-        rep["errors"].append(f"{clip_id}/{buf['stem']}: {last}, before the segment's last frame "
-                             f"{buf['end']}")
-    for stem, (s, e, _rows, _head) in pending:
-        rep["errors"].append(f"{clip_id}/{stem}: {last}, before the segment's first frame {s}")
-    _mark_if_complete(out_video, clip_id, stems, rep, check_only)
-    return rep
+    finally:
+        if enc != Path(src_path):
+            work.unlink(missing_ok=True)
 
 
 def _mark_if_complete(out_video: Path, clip_id, stems, rep, check_only):
@@ -345,8 +373,9 @@ def main():
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--tables", required=True,
                     help="HuRo-Ego4D's clips_chunked directory, as downloaded")
-    ap.add_argument("--source", required=True,
-                    help="your own copy of the Ego4D corpus (the Ego4D CLI's <dir>/v2/clips)")
+    ap.add_argument("--source", default=None,
+                    help="your own copy of the Ego4D corpus (the Ego4D CLI's <dir>/v2/clips). "
+                         "Required unless --check-only, which reads no video at all")
     ap.add_argument("--out", default=None,
                     help="the tree to write into, without the _chunked suffix, as the stages take "
                          "it. Defaults to --tables with that suffix removed, which is the only "
@@ -357,6 +386,8 @@ def main():
                     help="run every table check, write nothing; needs neither the corpus nor "
                          "ffmpeg, and clips you have not downloaded are reported, not failed")
     args = ap.parse_args()
+    if args.source is None and not args.check_only:
+        ap.error("--source is required unless --check-only, which reads no video at all")
 
     tables_root = Path(osp.normpath(args.tables))
     annot_root = tables_root / "original" / "annot"
@@ -389,11 +420,24 @@ def main():
     # <input_dir>_chunked/original/annot, so video written anywhere else leaves it with nothing to
     # do and it exits cleanly having done nothing.
     out_root = str(tables_root)[: -len("_chunked")]
-    if args.out is not None and osp.normpath(args.out) != out_root:
-        sys.exit(f"--out {args.out} would put the video beside the tables instead of in with "
-                 f"them, and stage 7 reads the two together: it lists clips from "
-                 f"{osp.normpath(args.out)}_chunked/original/annot, which your tables are not in, "
-                 f"and would exit having written nothing. Drop --out, or pass --out {out_root}.")
+    # Compared as real paths, so the same tree named absolutely, or through a link or a `..`, is
+    # the same tree and not a refusal.
+    if args.out is not None and osp.realpath(args.out) != osp.realpath(out_root):
+        sys.exit(f"--out {args.out} names a different tree from the one your tables are in, and "
+                 f"stage 7 reads the two together: it would list clips from "
+                 f"{osp.normpath(args.out)}_chunked/original/annot, find none, and exit having "
+                 f"written nothing. Drop --out, or pass --out {out_root}.")
+
+    # An earlier version kept every re-encode here, which is about as large again as the corpus
+    # itself, and a killed run can leave one behind. Nothing reads them, so say so rather than
+    # leave the reader to find the directory.
+    stale = sorted(Path(out_root + "_source30").glob("*.mp4")) if not args.check_only else []
+    if stale:
+        mib = sum(f.stat().st_size for f in stale) / 2**20
+        size = f"{mib / 1024:.1f} GiB" if mib >= 1024 else f"{mib:.0f} MiB"
+        print(f"note: {len(stale)} re-encoded clip{'' if len(stale) == 1 else 's'} ({size}) "
+              f"{'is' if len(stale) == 1 else 'are'} left in {out_root}_source30 from an earlier "
+              "run. Nothing reads that directory; it can be deleted.")
 
     if args.clips is None:
         clips = sorted(p.name for p in annot_root.iterdir() if p.is_dir())
@@ -404,7 +448,8 @@ def main():
     if not clips:
         sys.exit("no clips selected")
 
-    index, duplicates = build_source_index(Path(args.source), clips)
+    index, duplicates = (build_source_index(Path(args.source), clips) if args.source
+                         else ({}, []))
     for d in duplicates:
         print("  !", d)
     ambiguous = {d.split(":", 1)[0] for d in duplicates}
@@ -413,7 +458,8 @@ def main():
         sys.exit(f"every selected clip has more than one matching source file under {args.source}")
     print(f"{len(clips)} clips, {args.jobs} at a time"
           + (" — checking only, nothing is written" if args.check_only else "")
-          + f"; {len(index)} of them found under {args.source}")
+          + (f"; {len(index)} of them found under {args.source}" if args.source
+             else "; no --source given, so the tables are all that is checked"))
     totals = {"segments": 0, "written": 0, "skipped": 0, "missing_source": 0, "reencoded": 0}
     errors, rectified, marked = list(duplicates), 0, 0
     with ProcessPoolExecutor(max_workers=args.jobs) as ex:
@@ -437,15 +483,26 @@ def main():
     print(f"{rectified} of {len(clips)} clips need rectification; their geometry columns "
           "describe the rectified frame")
     if totals["missing_source"]:
-        print(f"{totals['missing_source']} clips have no source video under {args.source}"
+        where = f" under {args.source}" if args.source else ""
+        print(f"{totals['missing_source']} clips have no source video{where}"
               + (" — every table check above still ran on them" if args.check_only
                  else "; download them and run this again"))
     if not args.check_only:
+        # Every re-encode this run made is already gone; the directory itself goes with it.
+        try:
+            os.rmdir(out_root + "_source30")
+        except OSError:
+            pass
         print(f"{marked} of {len(clips)} clips are complete and carry their "
               "original/video/<clip_id>.done marker")
-        if totals["written"]:
-            print(f"segments are under {out_root}_chunked/original/video/ — point the stages at "
-                  f"--input_dir {out_root}")
+        if totals["written"] or totals["skipped"]:
+            print(f"segments are under {out_root}_chunked/original/video/")
+        if marked == len(clips):
+            print(f"point the stages at --input_dir {out_root}")
+        else:
+            print(f"{len(clips) - marked} of {len(clips)} clips are not complete. Stage 7 raises "
+                  "on a clip whose annotations are present without its marker, so finish or "
+                  "remove those before running it.")
     sys.exit(1 if errors else 0)
 
 
